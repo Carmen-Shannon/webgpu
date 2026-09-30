@@ -4,7 +4,17 @@ package wgpu
 
 func (g *Surface) GetCapabilities(adapter *Adapter) (ret SurfaceCapabilities) {
 	// Based on https://developer.mozilla.org/en-US/docs/Web/API/GPUCanvasContext/configure
-	ret.Formats = []TextureFormat{TextureFormatBGRA8Unorm, TextureFormatRGBA8Unorm, TextureFormatRGBA16Float}
+	// List sRGB formats first: canvas targets should encode linear shader outputs
+	// to sRGB, matching wgpu-native surface format preference. Non-sRGB 8-bit
+	// formats remain available for callers that need raw canvas targets, and
+	// rgba16float remains for HDR composition.
+	ret.Formats = []TextureFormat{
+		TextureFormatBGRA8UnormSrgb,
+		TextureFormatRGBA8UnormSrgb,
+		TextureFormatBGRA8Unorm,
+		TextureFormatRGBA8Unorm,
+		TextureFormatRGBA16Float,
+	}
 	ret.AlphaModes = []CompositeAlphaMode{CompositeAlphaModeOpaque, CompositeAlphaModePremultiplied}
 	ret.PresentModes = []PresentMode{PresentModeImmediate}
 	return
