@@ -709,7 +709,7 @@ func (v FeatureName) String() string {
 	case FeatureNameBGRA8UnormStorage:
 		return "bgra8unorm-storage"
 	case FeatureNameFloat32Filterable:
-		return "float32filterable"
+		return "float32-filterable"
 	case FeatureNameFloat32Blendable:
 		return "float32blendable"
 	case FeatureNameClipDistances:
