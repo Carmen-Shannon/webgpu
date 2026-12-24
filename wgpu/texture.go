@@ -15,20 +15,27 @@ package wgpu
 
 */
 import "C"
+import (
+	"runtime"
+)
 
-func (g *Texture) TryCreateView(descriptor *TextureViewDescriptor) (*TextureView, error) {
+//go:noinline
+func (g *Texture) initView(view *TextureView, descriptor *TextureViewDescriptor) error {
+	defer runtime.KeepAlive(g)
+
 	var desc *C.WGPUTextureViewDescriptor
 
 	if descriptor != nil {
-		desc = &C.WGPUTextureViewDescriptor{
-			format:          C.WGPUTextureFormat(descriptor.Format),
-			dimension:       C.WGPUTextureViewDimension(descriptor.Dimension),
-			baseMipLevel:    C.uint32_t(descriptor.BaseMipLevel),
-			mipLevelCount:   C.uint32_t(descriptor.MipLevelCount),
-			baseArrayLayer:  C.uint32_t(descriptor.BaseArrayLayer),
-			arrayLayerCount: C.uint32_t(descriptor.ArrayLayerCount),
-			aspect:          C.WGPUTextureAspect(descriptor.Aspect),
-		}
+		// wgpu-native aborts the process if one of the counts is 0
+		value := initTextureView
+		desc = &value
+		desc.format = C.WGPUTextureFormat(descriptor.Format)
+		desc.dimension = C.WGPUTextureViewDimension(descriptor.Dimension)
+		desc.baseMipLevel = C.uint32_t(descriptor.BaseMipLevel)
+		setIfSet(&desc.mipLevelCount, descriptor.MipLevelCount)
+		desc.baseArrayLayer = C.uint32_t(descriptor.BaseArrayLayer)
+		setIfSet(&desc.arrayLayerCount, descriptor.ArrayLayerCount)
+		desc.aspect = C.WGPUTextureAspect(descriptor.Aspect)
 
 		label := stringViewOf(descriptor.Label)
 		defer label.Release()
@@ -39,51 +46,69 @@ func (g *Texture) TryCreateView(descriptor *TextureViewDescriptor) (*TextureView
 	defer errh.Done()
 
 	ref := C.go_wgpuTextureCreateView(
-		g.device,
+		g.use().device,
 		errh.ToPointer(),
-		g.ref,
+		g.use().ref,
 		desc,
 	)
 	if err := errh.ToError(); err != nil {
 		C.wgpuTextureViewRelease(ref)
-		return nil, err
+		return err
 	}
 
-	return releaseOnGC(&TextureView{ref: ref}), nil
+	view.init(ref)
+	return nil
 }
 
 func (g *Texture) Destroy() {
-	C.wgpuTextureDestroy(g.ref)
+	C.wgpuTextureDestroy(g.use().ref)
+	runtime.KeepAlive(g)
 }
 
 func (g *Texture) GetDepthOrArrayLayers() uint32 {
-	return uint32(C.wgpuTextureGetDepthOrArrayLayers(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return uint32(C.wgpuTextureGetDepthOrArrayLayers(g.use().ref))
 }
 
 func (g *Texture) GetDimension() TextureDimension {
-	return TextureDimension(C.wgpuTextureGetDimension(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return TextureDimension(C.wgpuTextureGetDimension(g.use().ref))
 }
 
 func (g *Texture) GetFormat() TextureFormat {
-	return TextureFormat(C.wgpuTextureGetFormat(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return TextureFormat(C.wgpuTextureGetFormat(g.use().ref))
 }
 
 func (g *Texture) GetHeight() uint32 {
-	return uint32(C.wgpuTextureGetHeight(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return uint32(C.wgpuTextureGetHeight(g.use().ref))
 }
 
 func (g *Texture) GetMipLevelCount() uint32 {
-	return uint32(C.wgpuTextureGetMipLevelCount(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return uint32(C.wgpuTextureGetMipLevelCount(g.use().ref))
 }
 
 func (g *Texture) GetSampleCount() uint32 {
-	return uint32(C.wgpuTextureGetSampleCount(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return uint32(C.wgpuTextureGetSampleCount(g.use().ref))
 }
 
 func (g *Texture) GetUsage() TextureUsage {
-	return TextureUsage(C.wgpuTextureGetUsage(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return TextureUsage(C.wgpuTextureGetUsage(g.use().ref))
 }
 
 func (g *Texture) GetWidth() uint32 {
-	return uint32(C.wgpuTextureGetWidth(g.ref))
+	defer runtime.KeepAlive(g)
+
+	return uint32(C.wgpuTextureGetWidth(g.use().ref))
 }

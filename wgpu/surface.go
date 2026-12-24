@@ -14,32 +14,16 @@ import (
 )
 
 func (g *Surface) GetCapabilities(adapter *Adapter) (ret SurfaceCapabilities) {
-	var caps C.WGPUSurfaceCapabilities
-	C.wgpuSurfaceGetCapabilities(g.ref, adapter.ref, &caps)
+	defer runtime.KeepAlive(g)
+	defer runtime.KeepAlive(adapter)
 
-	if caps.alphaModeCount == 0 && caps.formatCount == 0 && caps.presentModeCount == 0 {
+	// wgpu-native allocates the arrays on every call (NULL when empty), they must
+	// be freed with wgpuSurfaceCapabilitiesFreeMembers.
+	var caps C.WGPUSurfaceCapabilities
+	if C.wgpuSurfaceGetCapabilities(g.use().ref, adapter.use().ref, &caps) != C.WGPUStatus_Success {
 		return
 	}
-	if caps.formatCount > 0 {
-		formats, formatsSlice := callocSlice[C.WGPUTextureFormat](int(caps.formatCount))
-		defer free(formats)
-		caps.formats = formats
-		_ = formatsSlice
-	}
-	if caps.presentModeCount > 0 {
-		presentModes, presentModesSlice := callocSlice[C.WGPUPresentMode](int(caps.presentModeCount))
-		defer free(presentModes)
-		caps.presentModes = presentModes
-		_ = presentModesSlice
-	}
-	if caps.alphaModeCount > 0 {
-		alphaModes, alphaModesSlice := callocSlice[C.WGPUCompositeAlphaMode](int(caps.alphaModeCount))
-		defer free(alphaModes)
-		caps.alphaModes = alphaModes
-		_ = alphaModesSlice
-	}
-
-	C.wgpuSurfaceGetCapabilities(g.ref, adapter.ref, &caps)
+	defer C.wgpuSurfaceCapabilitiesFreeMembers(caps)
 
 	if caps.formatCount > 0 {
 		formatsTmp := unsafe.Slice((*TextureFormat)(caps.formats), caps.formatCount)
@@ -61,13 +45,15 @@ func (g *Surface) GetCapabilities(adapter *Adapter) (ret SurfaceCapabilities) {
 }
 
 func (g *Surface) Configure(device *Device, config *SurfaceConfiguration) {
-	if g.device != nil {
-		// release previously referenced device
-		C.wgpuDeviceRelease(g.device)
-		g.device = nil
-	}
+	defer runtime.KeepAlive(g)
 
-	g.device = device.addRef()
+	s := g.use()
+	previous := s.device
+	s.device = device.addRef()
+
+	if previous != nil {
+		C.wgpuDeviceRelease(previous)
+	}
 
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
@@ -87,16 +73,16 @@ func (g *Surface) Configure(device *Device, config *SurfaceConfiguration) {
 			pinner.Pin(nextInChain)
 		}
 
-		cfg = &C.WGPUSurfaceConfiguration{
-			device:      g.device,
-			format:      C.WGPUTextureFormat(config.Format),
-			usage:       C.WGPUTextureUsage(config.Usage),
-			alphaMode:   C.WGPUCompositeAlphaMode(config.AlphaMode),
-			width:       C.uint32_t(config.Width),
-			height:      C.uint32_t(config.Height),
-			presentMode: C.WGPUPresentMode(config.PresentMode),
-			nextInChain: (*C.WGPUChainedStruct)(unsafe.Pointer(nextInChain)),
-		}
+		value := initSurfaceConfiguration
+		cfg = &value
+		cfg.device = s.device
+		cfg.format = C.WGPUTextureFormat(config.Format)
+		setIfSet(&cfg.usage, config.Usage)
+		cfg.alphaMode = C.WGPUCompositeAlphaMode(config.AlphaMode)
+		cfg.width = C.uint32_t(config.Width)
+		cfg.height = C.uint32_t(config.Height)
+		cfg.presentMode = C.WGPUPresentMode(config.PresentMode)
+		cfg.nextInChain = (*C.WGPUChainedStruct)(unsafe.Pointer(nextInChain))
 
 		if len(config.ViewFormats) > 0 {
 			pinner.Pin(&config.ViewFormats[0])
@@ -106,46 +92,63 @@ func (g *Surface) Configure(device *Device, config *SurfaceConfiguration) {
 		}
 	}
 
-	C.wgpuSurfaceConfigure(g.ref, cfg)
+	C.wgpuSurfaceConfigure(s.ref, cfg)
 }
 
-// NOTE: you should typically not call [Texture.Release] on the returned texture.
-// Instead, you should call [TextureView.Release] on any [TextureView] you create from it.
-// You need to check the status of the returned texture, or use SurfaceTexture.Get.
-func (g *Surface) TryGetCurrentTexture() (SurfaceTexture, error) {
-	if g.device == nil {
-		return SurfaceTexture{}, errors.New("surface not configured")
+// wgpu may run callbacks during the call, which can move the stack. So the result can't
+// be on the stack, and gets reused instead.
+var surfaceTextures = makeTypedPool[C.WGPUSurfaceTexture]()
+
+// initCurrentTexture initializes current.Texture, or sets it to nil if there is no texture.
+//
+//go:noinline
+func (g *Surface) initCurrentTexture(current *SurfaceTexture) error {
+	defer runtime.KeepAlive(g)
+
+	s := g.use()
+	if s.device == nil {
+		return errors.New("surface not configured")
 	}
 
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
-	var surfaceTexture C.WGPUSurfaceTexture
+	surfaceTexture := surfaceTextures.GetZeroed()
+	defer surfaceTextures.Put(surfaceTexture)
+
 	C.go_wgpuSurfaceGetCurrentTexture(
-		g.device,
+		s.device,
 		errh.ToPointer(),
-		g.ref,
-		&surfaceTexture,
+		s.ref,
+		surfaceTexture,
 	)
 	if err := errh.ToError(); err != nil {
 		if surfaceTexture.texture != nil {
 			C.wgpuTextureRelease(surfaceTexture.texture)
 		}
 
-		return SurfaceTexture{}, err
+		return err
 	}
 
-	status := SurfaceGetCurrentTextureStatus(surfaceTexture.status)
+	current.Status = SurfaceGetCurrentTextureStatus(surfaceTexture.status)
 
-	var texture *Texture
-	if surfaceTexture.texture != nil {
-		C.wgpuDeviceAddRef(g.device)
-		texture = &Texture{device: g.device, ref: surfaceTexture.texture}
+	if surfaceTexture.texture == nil {
+		current.Texture = nil
+		return nil
 	}
 
-	return SurfaceTexture{Texture: texture, Status: status}, nil
+	C.wgpuDeviceAddRef(s.device)
+	current.Texture.init(surfaceTexture.texture, s.device)
+
+	// See the doc comment of TryGetCurrentTexture. wgpu-native keeps one presented flag
+	// per surface and resets it on acquire, so the release timing decides whether the
+	// frame is discarded.
+	current.Texture.state.keepOnGC = true
+
+	return nil
 }
 
 func (g *Surface) Present() {
-	C.wgpuSurfacePresent(g.ref)
+	C.wgpuSurfacePresent(g.use().ref)
+	runtime.KeepAlive(g)
 }

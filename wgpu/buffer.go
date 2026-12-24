@@ -4,28 +4,49 @@ package wgpu
 
 /*
 #include "gen_wgpu_wrappers.h"
-extern void gowebgpu_buffer_map_callback_c(WGPUMapAsyncStatus status, WGPUStringView message, void *userdata, void *userdata2);
+#include "callbacks.h"
 */
 import "C"
 import (
+	"runtime"
 	"unsafe"
 )
 
 func (p *Buffer) Destroy() {
-	C.wgpuBufferDestroy(p.ref)
+	C.wgpuBufferDestroy(p.use().ref)
+	runtime.KeepAlive(p)
 }
 
+// GetMappedRange returns the mapped memory itself, not a copy. The slice does not keep
+// the buffer reachable: do not use it after the buffer was unmapped, released, or
+// garbage collected.
 func (p *Buffer) GetMappedRange(offset, size uint) []byte {
-	buf := C.wgpuBufferGetMappedRange(p.ref, C.size_t(offset), C.size_t(size))
+	defer runtime.KeepAlive(p)
+
+	if size == WholeMapSize {
+		size = uint(p.GetSize()) - offset
+	}
+
+	buf := C.wgpuBufferGetMappedRange(p.use().ref, C.size_t(offset), C.size_t(size))
+	if size == 0 {
+		// wgpu-core maps an empty range to a dangling pointer (0x1), which the Go
+		// runtime aborts on when it copies a stack that holds it.
+		return nil
+	}
+
 	return unsafe.Slice((*byte)(buf), size)
 }
 
 func (p *Buffer) GetSize() uint64 {
-	return uint64(C.wgpuBufferGetSize(p.ref))
+	defer runtime.KeepAlive(p)
+
+	return uint64(C.wgpuBufferGetSize(p.use().ref))
 }
 
 func (p *Buffer) GetUsage() BufferUsage {
-	return BufferUsage(C.wgpuBufferGetUsage(p.ref))
+	defer runtime.KeepAlive(p)
+
+	return BufferUsage(C.wgpuBufferGetUsage(p.use().ref))
 }
 
 //export gowebgpu_buffer_map_callback_go
@@ -40,15 +61,17 @@ func gowebgpu_buffer_map_callback_go(status C.WGPUMapAsyncStatus, userdata unsaf
 }
 
 func (p *Buffer) TryMapAsync(mode MapMode, offset uint64, size uint64, callback BufferMapCallback) error {
+	defer runtime.KeepAlive(p)
+
 	callbackHandle := newHandle(callback)
 
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuBufferMapAsync(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		C.WGPUMapMode(mode),
 		C.size_t(offset),
 		C.size_t(size),
@@ -63,13 +86,15 @@ func (p *Buffer) TryMapAsync(mode MapMode, offset uint64, size uint64, callback 
 }
 
 func (p *Buffer) TryUnmap() error {
+	defer runtime.KeepAlive(p)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuBufferUnmap(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 	)
 
 	return errh.ToError()

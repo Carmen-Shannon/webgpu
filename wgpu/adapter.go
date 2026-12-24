@@ -7,40 +7,65 @@ package wgpu
 #include <stdlib.h>
 #include <wgpu.h>
 
-extern void gowebgpu_request_device_callback_c(WGPURequestDeviceStatus status, WGPUDevice device, char const *message, void *userdata);
-extern void gowebgpu_device_lost_callback_c(WGPUDevice const * device, WGPUDeviceLostReason reason, WGPUStringView message, void * userdata1, void * userdata2);
+#include "callbacks.h"
+
+// wgpuAdapterInfoFreeMembers takes the struct by value; calling it from C keeps
+// that copy off the Go stack.
+static inline void gowebgpu_adapter_info_free_members(WGPUAdapterInfo * info) {
+  wgpuAdapterInfoFreeMembers(*info);
+}
+
+static inline void gowebgpu_supported_features_free_members(WGPUSupportedFeatures * features) {
+  wgpuSupportedFeaturesFreeMembers(*features);
+}
 
 */
 import "C"
 import (
-	"errors"
+	"fmt"
+	"runtime"
 	"unsafe"
 )
 
 func (g *Adapter) GetFeatures() []FeatureName {
-	var supportedFeatures C.WGPUSupportedFeatures
-	C.wgpuAdapterGetFeatures(g.ref, (*C.WGPUSupportedFeatures)(unsafe.Pointer(&supportedFeatures)))
-	defer free(supportedFeatures.features)
+	defer runtime.KeepAlive(g)
 
-	features := make([]FeatureName, supportedFeatures.featureCount)
+	supported := callocOne[C.WGPUSupportedFeatures]()
+	defer free(supported)
 
-	for i := range int(supportedFeatures.featureCount) {
-		offset := uintptr(i) * sizeOf[C.WGPUFeatureName]()
-		features[i] = FeatureName(*(*C.WGPUFeatureName)(unsafe.Pointer(uintptr(unsafe.Pointer(supportedFeatures.features)) + offset)))
+	C.wgpuAdapterGetFeatures(g.use().ref, supported)
+	return takeFeatures(supported)
+}
+
+// takeFeatures copies the features and frees the array that wgpu-native allocated,
+// which libc free must not touch. The struct lives in C memory, because an empty
+// list comes back as a dangling pointer that the Go runtime rejects on a stack.
+func takeFeatures(supported *C.WGPUSupportedFeatures) []FeatureName {
+	defer C.gowebgpu_supported_features_free_members(supported)
+
+	features := make([]FeatureName, supported.featureCount)
+	if len(features) > 0 {
+		copy(features, unsafe.Slice((*FeatureName)(unsafe.Pointer(supported.features)), len(features)))
 	}
 
 	return features
 }
 
 func (g *Adapter) GetLimits() Limits {
+	defer runtime.KeepAlive(g)
+
 	var limits C.WGPULimits
 
 	nativeLimits := newNativeLimitsChain()
 	defer free(nativeLimits)
 	limits.nextInChain = (*C.WGPUChainedStruct)(unsafe.Pointer(nativeLimits))
 
-	C.wgpuAdapterGetLimits(g.ref, &limits)
+	C.wgpuAdapterGetLimits(g.use().ref, &limits)
 
+	return newLimits(&limits, nativeLimits)
+}
+
+func newLimits(limits *C.WGPULimits, nativeLimits *C.WGPUNativeLimits) Limits {
 	return Limits{
 		MaxTextureDimension1D:                     uint32(limits.maxTextureDimension1D),
 		MaxTextureDimension2D:                     uint32(limits.maxTextureDimension2D),
@@ -80,22 +105,25 @@ func (g *Adapter) GetLimits() Limits {
 	}
 }
 
-// newNativeLimitsChain allocates a WGPUNativeLimits with the sType set and every
-// limit undefined. wgpu-native ignores the chain without the sType. The caller frees it.
+// newNativeLimitsChain allocates a WGPUNativeLimits with every limit undefined.
+// The caller frees it.
 func newNativeLimitsChain() *C.WGPUNativeLimits {
 	nativeLimits := callocOne[C.WGPUNativeLimits]()
-	nativeLimits.chain.next = nil
-	nativeLimits.chain.sType = C.WGPUSType_NativeLimits
-	nativeLimits.maxNonSamplerBindings = C.WGPU_LIMIT_U32_UNDEFINED
-	nativeLimits.maxBindingArrayElementsPerShaderStage = C.WGPU_LIMIT_U32_UNDEFINED
-	nativeLimits.maxBindingArraySamplerElementsPerShaderStage = C.WGPU_LIMIT_U32_UNDEFINED
+	*nativeLimits = initNativeLimits
 	return nativeLimits
 }
 
 func (g *Adapter) GetInfo() AdapterInfo {
-	var info C.WGPUAdapterInfo
+	defer runtime.KeepAlive(g)
 
-	C.wgpuAdapterGetInfo(g.ref, &info)
+	// wgpu-native returns an empty string as a dangling pointer (0x1). The
+	// struct lives in C memory, because the Go runtime aborts on such a pointer
+	// when it copies a goroutine stack that holds one.
+	info := callocOne[C.WGPUAdapterInfo]()
+	defer free(info)
+
+	C.wgpuAdapterGetInfo(g.use().ref, info)
+	defer C.gowebgpu_adapter_info_free_members(info)
 
 	return AdapterInfo{
 		Vendor:       C.GoStringN(info.vendor.data, C.int(info.vendor.length)),
@@ -110,7 +138,9 @@ func (g *Adapter) GetInfo() AdapterInfo {
 }
 
 func (g *Adapter) HasFeature(feature FeatureName) bool {
-	hasFeature := C.wgpuAdapterHasFeature(g.ref, C.WGPUFeatureName(feature))
+	defer runtime.KeepAlive(g)
+
+	hasFeature := C.wgpuAdapterHasFeature(g.use().ref, C.WGPUFeatureName(feature))
 	return goBool(hasFeature)
 }
 
@@ -123,7 +153,7 @@ func gowebgpu_request_device_callback_go(status C.WGPURequestDeviceStatus, devic
 
 	cb, ok := handle.Value().(requestDeviceCb)
 	if ok {
-		device := releaseOnGC(&Device{ref: device})
+		device := newDevice(device)
 		cb(RequestDeviceStatus(status), device, C.GoStringN(message.data, C.int(message.length)))
 	}
 }
@@ -140,6 +170,8 @@ func gowebgpu_device_lost_callback_go(reason C.WGPUDeviceLostReason, message C.W
 }
 
 func (g *Adapter) RequestDevice(descriptor *DeviceDescriptor) (*Device, error) {
+	defer runtime.KeepAlive(g)
+
 	var desc *C.WGPUDeviceDescriptor = nil
 
 	if descriptor != nil {
@@ -173,47 +205,46 @@ func (g *Adapter) RequestDevice(descriptor *DeviceDescriptor) (*Device, error) {
 			requiredLimits := callocOne[C.WGPULimits]()
 			defer free(requiredLimits)
 
-			*requiredLimits = C.WGPULimits{
-				maxTextureDimension1D:                     C.uint32_t(l.MaxTextureDimension1D),
-				maxTextureDimension2D:                     C.uint32_t(l.MaxTextureDimension2D),
-				maxTextureDimension3D:                     C.uint32_t(l.MaxTextureDimension3D),
-				maxTextureArrayLayers:                     C.uint32_t(l.MaxTextureArrayLayers),
-				maxBindGroups:                             C.uint32_t(l.MaxBindGroups),
-				maxBindingsPerBindGroup:                   C.uint32_t(l.MaxBindingsPerBindGroup),
-				maxDynamicUniformBuffersPerPipelineLayout: C.uint32_t(l.MaxDynamicUniformBuffersPerPipelineLayout),
-				maxDynamicStorageBuffersPerPipelineLayout: C.uint32_t(l.MaxDynamicStorageBuffersPerPipelineLayout),
-				maxSampledTexturesPerShaderStage:          C.uint32_t(l.MaxSampledTexturesPerShaderStage),
-				maxSamplersPerShaderStage:                 C.uint32_t(l.MaxSamplersPerShaderStage),
-				maxStorageBuffersPerShaderStage:           C.uint32_t(l.MaxStorageBuffersPerShaderStage),
-				maxStorageTexturesPerShaderStage:          C.uint32_t(l.MaxStorageTexturesPerShaderStage),
-				maxUniformBuffersPerShaderStage:           C.uint32_t(l.MaxUniformBuffersPerShaderStage),
-				maxUniformBufferBindingSize:               C.uint64_t(l.MaxUniformBufferBindingSize),
-				maxStorageBufferBindingSize:               C.uint64_t(l.MaxStorageBufferBindingSize),
-				minUniformBufferOffsetAlignment:           C.uint32_t(l.MinUniformBufferOffsetAlignment),
-				minStorageBufferOffsetAlignment:           C.uint32_t(l.MinStorageBufferOffsetAlignment),
-				maxVertexBuffers:                          C.uint32_t(l.MaxVertexBuffers),
-				maxBufferSize:                             C.uint64_t(l.MaxBufferSize),
-				maxVertexAttributes:                       C.uint32_t(l.MaxVertexAttributes),
-				maxVertexBufferArrayStride:                C.uint32_t(l.MaxVertexBufferArrayStride),
-				maxInterStageShaderVariables:              C.uint32_t(l.MaxInterStageShaderVariables),
-				maxColorAttachments:                       C.uint32_t(l.MaxColorAttachments),
-				maxColorAttachmentBytesPerSample:          C.uint32_t(l.MaxColorAttachmentBytesPerSample),
-				maxComputeWorkgroupStorageSize:            C.uint32_t(l.MaxComputeWorkgroupStorageSize),
-				maxComputeInvocationsPerWorkgroup:         C.uint32_t(l.MaxComputeInvocationsPerWorkgroup),
-				maxComputeWorkgroupSizeX:                  C.uint32_t(l.MaxComputeWorkgroupSizeX),
-				maxComputeWorkgroupSizeY:                  C.uint32_t(l.MaxComputeWorkgroupSizeY),
-				maxComputeWorkgroupSizeZ:                  C.uint32_t(l.MaxComputeWorkgroupSizeZ),
-				maxComputeWorkgroupsPerDimension:          C.uint32_t(l.MaxComputeWorkgroupsPerDimension),
-				maxImmediateSize:                          C.uint32_t(l.MaxImmediateSize),
-			}
+			*requiredLimits = initLimits
+			setIfSet(&requiredLimits.maxTextureDimension1D, l.MaxTextureDimension1D)
+			setIfSet(&requiredLimits.maxTextureDimension2D, l.MaxTextureDimension2D)
+			setIfSet(&requiredLimits.maxTextureDimension3D, l.MaxTextureDimension3D)
+			setIfSet(&requiredLimits.maxTextureArrayLayers, l.MaxTextureArrayLayers)
+			setIfSet(&requiredLimits.maxBindGroups, l.MaxBindGroups)
+			setIfSet(&requiredLimits.maxBindingsPerBindGroup, l.MaxBindingsPerBindGroup)
+			setIfSet(&requiredLimits.maxDynamicUniformBuffersPerPipelineLayout, l.MaxDynamicUniformBuffersPerPipelineLayout)
+			setIfSet(&requiredLimits.maxDynamicStorageBuffersPerPipelineLayout, l.MaxDynamicStorageBuffersPerPipelineLayout)
+			setIfSet(&requiredLimits.maxSampledTexturesPerShaderStage, l.MaxSampledTexturesPerShaderStage)
+			setIfSet(&requiredLimits.maxSamplersPerShaderStage, l.MaxSamplersPerShaderStage)
+			setIfSet(&requiredLimits.maxStorageBuffersPerShaderStage, l.MaxStorageBuffersPerShaderStage)
+			setIfSet(&requiredLimits.maxStorageTexturesPerShaderStage, l.MaxStorageTexturesPerShaderStage)
+			setIfSet(&requiredLimits.maxUniformBuffersPerShaderStage, l.MaxUniformBuffersPerShaderStage)
+			setIfSet(&requiredLimits.maxUniformBufferBindingSize, l.MaxUniformBufferBindingSize)
+			setIfSet(&requiredLimits.maxStorageBufferBindingSize, l.MaxStorageBufferBindingSize)
+			setIfSet(&requiredLimits.minUniformBufferOffsetAlignment, l.MinUniformBufferOffsetAlignment)
+			setIfSet(&requiredLimits.minStorageBufferOffsetAlignment, l.MinStorageBufferOffsetAlignment)
+			setIfSet(&requiredLimits.maxVertexBuffers, l.MaxVertexBuffers)
+			setIfSet(&requiredLimits.maxBufferSize, l.MaxBufferSize)
+			setIfSet(&requiredLimits.maxVertexAttributes, l.MaxVertexAttributes)
+			setIfSet(&requiredLimits.maxVertexBufferArrayStride, l.MaxVertexBufferArrayStride)
+			setIfSet(&requiredLimits.maxInterStageShaderVariables, l.MaxInterStageShaderVariables)
+			setIfSet(&requiredLimits.maxColorAttachments, l.MaxColorAttachments)
+			setIfSet(&requiredLimits.maxColorAttachmentBytesPerSample, l.MaxColorAttachmentBytesPerSample)
+			setIfSet(&requiredLimits.maxComputeWorkgroupStorageSize, l.MaxComputeWorkgroupStorageSize)
+			setIfSet(&requiredLimits.maxComputeInvocationsPerWorkgroup, l.MaxComputeInvocationsPerWorkgroup)
+			setIfSet(&requiredLimits.maxComputeWorkgroupSizeX, l.MaxComputeWorkgroupSizeX)
+			setIfSet(&requiredLimits.maxComputeWorkgroupSizeY, l.MaxComputeWorkgroupSizeY)
+			setIfSet(&requiredLimits.maxComputeWorkgroupSizeZ, l.MaxComputeWorkgroupSizeZ)
+			setIfSet(&requiredLimits.maxComputeWorkgroupsPerDimension, l.MaxComputeWorkgroupsPerDimension)
+			setIfSet(&requiredLimits.maxImmediateSize, l.MaxImmediateSize)
 			desc.requiredLimits = requiredLimits
 
 			nativeLimits := newNativeLimitsChain()
 			defer free(nativeLimits)
 
-			nativeLimits.maxNonSamplerBindings = C.uint32_t(l.MaxNonSamplerBindings)
-			nativeLimits.maxBindingArrayElementsPerShaderStage = C.uint32_t(l.MaxBindingArrayElementsPerShaderStage)
-			nativeLimits.maxBindingArraySamplerElementsPerShaderStage = C.uint32_t(l.MaxBindingArraySamplerElementsPerShaderStage)
+			setIfSet(&nativeLimits.maxNonSamplerBindings, l.MaxNonSamplerBindings)
+			setIfSet(&nativeLimits.maxBindingArrayElementsPerShaderStage, l.MaxBindingArrayElementsPerShaderStage)
+			setIfSet(&nativeLimits.maxBindingArraySamplerElementsPerShaderStage, l.MaxBindingArraySamplerElementsPerShaderStage)
 
 			desc.requiredLimits.nextInChain = (*C.WGPUChainedStruct)(unsafe.Pointer(nativeLimits))
 		}
@@ -247,20 +278,22 @@ func (g *Adapter) RequestDevice(descriptor *DeviceDescriptor) (*Device, error) {
 
 	var status RequestDeviceStatus
 	var device *Device
+	var message string
 
-	var cb requestDeviceCb = func(s RequestDeviceStatus, d *Device, _ string) {
+	var cb requestDeviceCb = func(s RequestDeviceStatus, d *Device, m string) {
 		status = s
 		device = d
+		message = m
 	}
 	handle := newHandle(cb)
-	C.wgpuAdapterRequestDevice(g.ref, desc, C.WGPURequestDeviceCallbackInfo{
+	C.wgpuAdapterRequestDevice(g.use().ref, desc, C.WGPURequestDeviceCallbackInfo{
 		mode:      C.WGPUCallbackMode_AllowSpontaneous,
 		callback:  C.WGPURequestDeviceCallback(C.gowebgpu_request_device_callback_c),
 		userdata1: handle.ToPointer(),
 	})
 
 	if status != RequestDeviceStatusSuccess {
-		return nil, errors.New("failed to request device")
+		return nil, fmt.Errorf("failed to request device: %s: %s", status, message)
 	}
 
 	return device, nil

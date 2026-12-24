@@ -18,7 +18,12 @@ func (g *Buffer) GetMappedRange(offset, size uint) []byte {
 	// TODO(kai): this does not work for writing because it does not get
 	//  the actual pointer to the byte data; this is only really
 	//  possible with GopherJS.
-	buf := g.jsValue.Call("getMappedRange", offset, size)
+	var jsSize any = size
+	if size == WholeMapSize {
+		jsSize = js.Undefined()
+	}
+
+	buf := g.jsValue.Call("getMappedRange", offset, jsSize)
 	src := js.Global().Get("Uint8ClampedArray").New(buf)
 	dst := make([]byte, src.Length())
 	js.CopyBytesToGo(dst, src)
@@ -33,21 +38,23 @@ func (p *Buffer) GetUsage() BufferUsage {
 	return BufferUsage(p.jsValue.Get("usage").Int())
 }
 
+// TryMapAsync returns before the buffer is mapped, as on native. Only access the
+// mapped range in the callback, or after Device.Poll(true, nil).
 func (g *Buffer) TryMapAsync(mode MapMode, offset uint64, size uint64, callback BufferMapCallback) (err error) {
 	defer handleJsException(&err)
 
 	// mapAsync will just return a promise
-	promise := g.jsValue.Call("mapAsync", uint32(mode), offset, size)
+	promise := g.jsValue.Call("mapAsync", uint32(mode), offset, uint64ToJS(size))
 
-	// TODO probably better to use .Then(...) on the promise
-	//  to schedule the callback some time in the future and not to block here
-	_, ok := jsx.Await(promise)
-	if !ok {
-		callback(MapAsyncStatusError)
-		return
-	}
+	go func() {
+		if _, ok := jsx.Await(promise); !ok {
+			callback(MapAsyncStatusError)
+			return
+		}
 
-	callback(MapAsyncStatusSuccess)
+		callback(MapAsyncStatusSuccess)
+	}()
+
 	return
 }
 

@@ -2,6 +2,10 @@
 
 package wgpu
 
+import (
+	"syscall/js"
+)
+
 // PipelineLayoutDescriptor as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpupipelinelayoutdescriptor
 type PipelineLayoutDescriptor struct {
@@ -9,12 +13,10 @@ type PipelineLayoutDescriptor struct {
 	BindGroupLayouts []*BindGroupLayout
 }
 
-func (g *PipelineLayoutDescriptor) toJS() any {
-	return map[string]any{
-		"bindGroupLayouts": mapSlice(g.BindGroupLayouts, func(layout *BindGroupLayout) any {
-			return pointerToJS(layout)
-		}),
-	}
+func (g *PipelineLayoutDescriptor) toJS() js.Value {
+	return js.ValueOf(map[string]any{
+		"bindGroupLayouts": sliceToJS(g.BindGroupLayouts, pointerToJS[BindGroupLayout]),
+	})
 }
 
 // VertexAttribute as described:
@@ -25,12 +27,12 @@ type VertexAttribute struct {
 	ShaderLocation uint32
 }
 
-func (g VertexAttribute) toJS() any {
-	return map[string]any{
+func (g VertexAttribute) toJS() js.Value {
+	return js.ValueOf(map[string]any{
 		"format":         enumToJS(g.Format),
 		"offset":         g.Offset,
 		"shaderLocation": g.ShaderLocation,
-	}
+	})
 }
 
 // VertexBufferLayout as described:
@@ -41,32 +43,29 @@ type VertexBufferLayout struct {
 	Attributes  []VertexAttribute
 }
 
-func (g VertexBufferLayout) toJS() any {
+func (g VertexBufferLayout) toJS() js.Value {
 	result := make(map[string]any)
 	result["arrayStride"] = g.ArrayStride
 	result["stepMode"] = enumToJS(g.StepMode)
-	result["attributes"] = mapSlice(g.Attributes, func(attrib VertexAttribute) any {
-		return attrib.toJS()
-	})
-	return result
+	result["attributes"] = sliceToJS(g.Attributes, VertexAttribute.toJS)
+	return js.ValueOf(result)
 }
 
 // VertexState as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpuvertexstate
 type VertexState struct {
-	Module     *ShaderModule
+	Module *ShaderModule
+	// EntryPoint can be empty if the module has only one entry point for the stage.
 	EntryPoint string
 	Buffers    []VertexBufferLayout
 }
 
-func (g VertexState) toJS() any {
-	return map[string]any{
+func (g VertexState) toJS() js.Value {
+	return js.ValueOf(map[string]any{
 		"module":     pointerToJS(g.Module),
-		"entryPoint": g.EntryPoint,
-		"buffers": mapSlice(g.Buffers, func(layout VertexBufferLayout) any {
-			return layout.toJS()
-		}),
-	}
+		"entryPoint": entryPointToJS(g.EntryPoint),
+		"buffers":    sliceToJS(g.Buffers, VertexBufferLayout.toJS),
+	})
 }
 
 // PrimitiveState as described:
@@ -78,13 +77,13 @@ type PrimitiveState struct {
 	CullMode         CullMode
 }
 
-func (g PrimitiveState) toJS() any {
+func (g PrimitiveState) toJS() js.Value {
 	result := make(map[string]any)
 	result["topology"] = enumToJS(g.Topology)
 	result["stripIndexFormat"] = enumToJS(g.StripIndexFormat)
 	result["frontFace"] = enumToJS(g.FrontFace)
 	result["cullMode"] = enumToJS(g.CullMode)
-	return result
+	return js.ValueOf(result)
 }
 
 // StencilFaceState as described:
@@ -96,23 +95,25 @@ type StencilFaceState struct {
 	PassOp      StencilOperation
 }
 
-func (g StencilFaceState) toJS() any {
+func (g StencilFaceState) toJS() js.Value {
 	result := make(map[string]any)
 	result["compare"] = enumToJS(g.Compare)
 	result["failOp"] = enumToJS(g.FailOp)
 	result["depthFailOp"] = enumToJS(g.DepthFailOp)
 	result["passOp"] = enumToJS(g.PassOp)
-	return result
+	return js.ValueOf(result)
 }
 
 // DepthStencilState as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpudepthstencilstate
 type DepthStencilState struct {
-	Format              TextureFormat
-	DepthWriteEnabled   OptionalBool
-	DepthCompare        CompareFunction
-	StencilFront        StencilFaceState
-	StencilBack         StencilFaceState
+	Format TextureFormat
+	// DepthWriteEnabled treats OptionalBoolUndefined as false.
+	DepthWriteEnabled OptionalBool
+	DepthCompare      CompareFunction
+	StencilFront      StencilFaceState
+	StencilBack       StencilFaceState
+	// StencilReadMask and StencilWriteMask have no default. Use 0xffffffff for all bits.
 	StencilReadMask     uint32
 	StencilWriteMask    uint32
 	DepthBias           int32
@@ -120,14 +121,10 @@ type DepthStencilState struct {
 	DepthBiasClamp      float32
 }
 
-func (g DepthStencilState) toJS() any {
+func (g DepthStencilState) toJS() js.Value {
 	result := make(map[string]any)
 	result["format"] = enumToJS(g.Format)
-	if g.DepthWriteEnabled == OptionalBoolTrue {
-		result["depthWriteEnabled"] = true
-	} else if g.DepthWriteEnabled == OptionalBoolFalse {
-		result["depthWriteEnabled"] = false
-	}
+	result["depthWriteEnabled"] = g.DepthWriteEnabled == OptionalBoolTrue
 	result["depthCompare"] = enumToJS(g.DepthCompare)
 	result["stencilFront"] = g.StencilFront.toJS()
 	result["stencilBack"] = g.StencilBack.toJS()
@@ -136,23 +133,25 @@ func (g DepthStencilState) toJS() any {
 	result["depthBias"] = g.DepthBias
 	result["depthBiasSlopeScale"] = g.DepthBiasSlopeScale
 	result["depthBiasClamp"] = g.DepthBiasClamp
-	return result
+	return js.ValueOf(result)
 }
 
 // MultisampleState as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpumultisamplestate
 type MultisampleState struct {
-	Count                  uint32
+	// Count defaults to 1 if it is 0.
+	Count uint32
+	// Mask has no default: 0 draws nothing. Use 0xffffffff to draw all samples.
 	Mask                   uint32
 	AlphaToCoverageEnabled bool
 }
 
-func (g MultisampleState) toJS() any {
+func (g MultisampleState) toJS() js.Value {
 	result := make(map[string]any)
-	result["count"] = g.Count
+	result["count"] = uint32ToJS(g.Count)
 	result["mask"] = g.Mask
 	result["alphaToCoverageEnabled"] = g.AlphaToCoverageEnabled
-	return result
+	return js.ValueOf(result)
 }
 
 // BlendComponent as described:
@@ -163,12 +162,12 @@ type BlendComponent struct {
 	DstFactor BlendFactor
 }
 
-func (g BlendComponent) toJS() any {
+func (g BlendComponent) toJS() js.Value {
 	result := make(map[string]any)
 	result["operation"] = enumToJS(g.Operation)
 	result["srcFactor"] = enumToJS(g.SrcFactor)
 	result["dstFactor"] = enumToJS(g.DstFactor)
-	return result
+	return js.ValueOf(result)
 }
 
 // BlendState as described:
@@ -178,45 +177,45 @@ type BlendState struct {
 	Alpha BlendComponent
 }
 
-func (g BlendState) toJS() any {
-	return map[string]any{
+func (g BlendState) toJS() js.Value {
+	return js.ValueOf(map[string]any{
 		"color": g.Color.toJS(),
 		"alpha": g.Alpha.toJS(),
-	}
+	})
 }
 
 // ColorTargetState as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpucolortargetstate
 type ColorTargetState struct {
-	Format    TextureFormat
-	Blend     *BlendState
+	Format TextureFormat
+	Blend  *BlendState
+	// WriteMask has no default: 0 writes nothing. Use ColorWriteMaskAll to write all channels.
 	WriteMask ColorWriteMask
 }
 
-func (g ColorTargetState) toJS() any {
+func (g ColorTargetState) toJS() js.Value {
 	result := make(map[string]any)
 	result["format"] = enumToJS(g.Format)
 	result["blend"] = pointerToJS(g.Blend)
 	result["writeMask"] = uint32(g.WriteMask)
-	return result
+	return js.ValueOf(result)
 }
 
 // FragmentState as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpufragmentstate
 type FragmentState struct {
-	Module     *ShaderModule
+	Module *ShaderModule
+	// EntryPoint can be empty if the module has only one entry point for the stage.
 	EntryPoint string
 	Targets    []ColorTargetState
 }
 
-func (g FragmentState) toJS() any {
-	return map[string]any{
+func (g FragmentState) toJS() js.Value {
+	return js.ValueOf(map[string]any{
 		"module":     pointerToJS(g.Module),
-		"entryPoint": g.EntryPoint,
-		"targets": mapSlice(g.Targets, func(target ColorTargetState) any {
-			return target.toJS()
-		}),
-	}
+		"entryPoint": entryPointToJS(g.EntryPoint),
+		"targets":    sliceToJS(g.Targets, ColorTargetState.toJS),
+	})
 }
 
 // RenderPipeline as described:

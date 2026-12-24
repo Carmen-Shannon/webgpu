@@ -6,6 +6,7 @@ package wgpu
 import "C"
 import (
 	"errors"
+	"runtime"
 )
 
 type ComputePassDescriptor struct {
@@ -13,18 +14,24 @@ type ComputePassDescriptor struct {
 	TimestampWrites *PassTimestampWrites
 }
 
+// cPassTimestampWrites returns a struct that refers to the query set, the caller must
+// keep w alive until the C call returned.
 func cPassTimestampWrites(w *PassTimestampWrites) (*C.WGPUPassTimestampWrites, func()) {
 	if w == nil || w.QuerySet == nil {
 		return nil, func() {}
 	}
 	writes := callocOne[C.WGPUPassTimestampWrites]()
-	writes.querySet = w.QuerySet.ref
+	writes.querySet = w.QuerySet.use().ref
 	writes.beginningOfPassWriteIndex = C.uint32_t(w.BeginningOfPassWriteIndex)
 	writes.endOfPassWriteIndex = C.uint32_t(w.EndOfPassWriteIndex)
 	return writes, func() { free(writes) }
 }
 
-func (p *CommandEncoder) BeginComputePass(descriptor *ComputePassDescriptor) *ComputePassEncoder {
+//go:noinline
+func (p *CommandEncoder) initComputePass(pass *ComputePassEncoder, descriptor *ComputePassDescriptor) {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(descriptor)
+
 	var desc C.WGPUComputePassDescriptor
 
 	if descriptor != nil {
@@ -37,17 +44,21 @@ func (p *CommandEncoder) BeginComputePass(descriptor *ComputePassDescriptor) *Co
 		desc.timestampWrites = timestampWrites
 	}
 
-	ref := C.wgpuCommandEncoderBeginComputePass(p.ref, &desc)
+	ref := C.wgpuCommandEncoderBeginComputePass(p.use().ref, &desc)
 	if ref == nil {
 		err := errors.New("failed to acquire ComputePassEncoder")
 		panic(wrap(err, ""))
 	}
 
-	C.wgpuDeviceAddRef(p.device)
-	return releaseOnGC(&ComputePassEncoder{device: p.device, ref: ref})
+	C.wgpuDeviceAddRef(p.use().device)
+	pass.init(ref, p.use().device)
 }
 
-func (p *CommandEncoder) TryBeginRenderPass(descriptor *RenderPassDescriptor) (*RenderPassEncoder, error) {
+//go:noinline
+func (p *CommandEncoder) initRenderPass(pass *RenderPassEncoder, descriptor *RenderPassDescriptor) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(descriptor)
+
 	var desc C.WGPURenderPassDescriptor
 
 	if descriptor != nil {
@@ -61,22 +72,20 @@ func (p *CommandEncoder) TryBeginRenderPass(descriptor *RenderPassDescriptor) (*
 			defer free(colorAttachments)
 
 			for i, v := range descriptor.ColorAttachments {
-				colorAttachment := C.WGPURenderPassColorAttachment{
-					loadOp:     C.WGPULoadOp(v.LoadOp),
-					storeOp:    C.WGPUStoreOp(v.StoreOp),
-					depthSlice: C.WGPU_DEPTH_SLICE_UNDEFINED,
-					clearValue: C.WGPUColor{
-						r: C.double(v.ClearValue.R),
-						g: C.double(v.ClearValue.G),
-						b: C.double(v.ClearValue.B),
-						a: C.double(v.ClearValue.A),
-					},
+				colorAttachment := initColorAttachment
+				colorAttachment.loadOp = C.WGPULoadOp(v.LoadOp)
+				colorAttachment.storeOp = C.WGPUStoreOp(v.StoreOp)
+				colorAttachment.clearValue = C.WGPUColor{
+					r: C.double(v.ClearValue.R),
+					g: C.double(v.ClearValue.G),
+					b: C.double(v.ClearValue.B),
+					a: C.double(v.ClearValue.A),
 				}
 				if v.View != nil {
-					colorAttachment.view = v.View.ref
+					colorAttachment.view = v.View.use().ref
 				}
 				if v.ResolveTarget != nil {
-					colorAttachment.resolveTarget = v.ResolveTarget.ref
+					colorAttachment.resolveTarget = v.ResolveTarget.use().ref
 				}
 
 				colorAttachmentsSlice[i] = colorAttachment
@@ -91,7 +100,7 @@ func (p *CommandEncoder) TryBeginRenderPass(descriptor *RenderPassDescriptor) (*
 			defer free(depthStencilAttachment)
 
 			if descriptor.DepthStencilAttachment.View != nil {
-				depthStencilAttachment.view = descriptor.DepthStencilAttachment.View.ref
+				depthStencilAttachment.view = descriptor.DepthStencilAttachment.View.use().ref
 			}
 			depthStencilAttachment.depthLoadOp = C.WGPULoadOp(descriptor.DepthStencilAttachment.DepthLoadOp)
 			depthStencilAttachment.depthStoreOp = C.WGPUStoreOp(descriptor.DepthStencilAttachment.DepthStoreOp)
@@ -113,24 +122,37 @@ func (p *CommandEncoder) TryBeginRenderPass(descriptor *RenderPassDescriptor) (*
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
-	ref := C.go_wgpuCommandEncoderBeginRenderPass(p.device, errh.ToPointer(), p.ref, &desc)
+	ref := C.go_wgpuCommandEncoderBeginRenderPass(p.use().device, errh.ToPointer(), p.use().ref, &desc)
 	if err := errh.ToError(); err != nil {
-		return nil, err
+		C.wgpuRenderPassEncoderRelease(ref)
+		return err
 	}
 
-	C.wgpuDeviceAddRef(p.device)
-	return releaseOnGC(&RenderPassEncoder{device: p.device, ref: ref}), nil
+	C.wgpuDeviceAddRef(p.use().device)
+	pass.init(ref, p.use().device)
+
+	return nil
 }
 
+// TryClearBuffer fills the range with zeros. Use WholeSize to clear the rest
+// of the buffer. A size of 0 does nothing.
 func (p *CommandEncoder) TryClearBuffer(buffer *Buffer, offset uint64, size uint64) error {
+	if size == 0 {
+		// wgpu-native aborts the process on a size of 0
+		return nil
+	}
+
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(buffer)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderClearBuffer(
-		p.device,
+		p.use().device,
 		errh.errStr,
-		p.ref,
-		buffer.ref,
+		p.use().ref,
+		buffer.use().ref,
 		C.uint64_t(offset),
 		C.uint64_t(size),
 	)
@@ -139,16 +161,20 @@ func (p *CommandEncoder) TryClearBuffer(buffer *Buffer, offset uint64, size uint
 }
 
 func (p *CommandEncoder) TryCopyBufferToBuffer(source *Buffer, sourceOffset uint64, destination *Buffer, destinationOffset uint64, size uint64) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(source)
+	defer runtime.KeepAlive(destination)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderCopyBufferToBuffer(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
-		source.ref,
+		p.use().ref,
+		source.use().ref,
 		C.uint64_t(sourceOffset),
-		destination.ref,
+		destination.use().ref,
 		C.uint64_t(destinationOffset),
 		C.uint64_t(size),
 	)
@@ -156,17 +182,25 @@ func (p *CommandEncoder) TryCopyBufferToBuffer(source *Buffer, sourceOffset uint
 	return errh.ToError()
 }
 
+func (l TexelCopyBufferLayout) toC() C.WGPUTexelCopyBufferLayout {
+	layout := initTexelCopyBufferLayout
+	layout.offset = C.uint64_t(l.Offset)
+	setIfSet(&layout.bytesPerRow, l.BytesPerRow)
+	setIfSet(&layout.rowsPerImage, l.RowsPerImage)
+	return layout
+}
+
 func (p *CommandEncoder) TryCopyBufferToTexture(source *TexelCopyBufferInfo, destination *TexelCopyTextureInfo, copySize *Extent3D) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(source)
+	defer runtime.KeepAlive(destination)
+
 	var src C.WGPUTexelCopyBufferInfo
 	if source != nil {
 		if source.Buffer != nil {
-			src.buffer = source.Buffer.ref
+			src.buffer = source.Buffer.use().ref
 		}
-		src.layout = C.WGPUTexelCopyBufferLayout{
-			offset:       C.uint64_t(source.Layout.Offset),
-			bytesPerRow:  C.uint32_t(source.Layout.BytesPerRow),
-			rowsPerImage: C.uint32_t(source.Layout.RowsPerImage),
-		}
+		src.layout = source.Layout.toC()
 	}
 
 	var dst C.WGPUTexelCopyTextureInfo
@@ -181,7 +215,7 @@ func (p *CommandEncoder) TryCopyBufferToTexture(source *TexelCopyBufferInfo, des
 			aspect: C.WGPUTextureAspect(destination.Aspect),
 		}
 		if destination.Texture != nil {
-			dst.texture = destination.Texture.ref
+			dst.texture = destination.Texture.use().ref
 		}
 	}
 
@@ -198,9 +232,9 @@ func (p *CommandEncoder) TryCopyBufferToTexture(source *TexelCopyBufferInfo, des
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderCopyBufferToTexture(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		&src,
 		&dst,
 		&cpySize,
@@ -210,6 +244,10 @@ func (p *CommandEncoder) TryCopyBufferToTexture(source *TexelCopyBufferInfo, des
 }
 
 func (p *CommandEncoder) TryCopyTextureToBuffer(source *TexelCopyTextureInfo, destination *TexelCopyBufferInfo, copySize *Extent3D) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(source)
+	defer runtime.KeepAlive(destination)
+
 	var src C.WGPUTexelCopyTextureInfo
 	if source != nil {
 		src = C.WGPUTexelCopyTextureInfo{
@@ -222,20 +260,16 @@ func (p *CommandEncoder) TryCopyTextureToBuffer(source *TexelCopyTextureInfo, de
 			aspect: C.WGPUTextureAspect(source.Aspect),
 		}
 		if source.Texture != nil {
-			src.texture = source.Texture.ref
+			src.texture = source.Texture.use().ref
 		}
 	}
 
 	var dst C.WGPUTexelCopyBufferInfo
 	if destination != nil {
 		if destination.Buffer != nil {
-			dst.buffer = destination.Buffer.ref
+			dst.buffer = destination.Buffer.use().ref
 		}
-		dst.layout = C.WGPUTexelCopyBufferLayout{
-			offset:       C.uint64_t(destination.Layout.Offset),
-			bytesPerRow:  C.uint32_t(destination.Layout.BytesPerRow),
-			rowsPerImage: C.uint32_t(destination.Layout.RowsPerImage),
-		}
+		dst.layout = destination.Layout.toC()
 	}
 
 	var cpySize C.WGPUExtent3D
@@ -251,9 +285,9 @@ func (p *CommandEncoder) TryCopyTextureToBuffer(source *TexelCopyTextureInfo, de
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderCopyTextureToBuffer(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		&src,
 		&dst,
 		&cpySize,
@@ -263,6 +297,10 @@ func (p *CommandEncoder) TryCopyTextureToBuffer(source *TexelCopyTextureInfo, de
 }
 
 func (p *CommandEncoder) TryCopyTextureToTexture(source *TexelCopyTextureInfo, destination *TexelCopyTextureInfo, copySize *Extent3D) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(source)
+	defer runtime.KeepAlive(destination)
+
 	var src C.WGPUTexelCopyTextureInfo
 	if source != nil {
 		src = C.WGPUTexelCopyTextureInfo{
@@ -275,7 +313,7 @@ func (p *CommandEncoder) TryCopyTextureToTexture(source *TexelCopyTextureInfo, d
 			aspect: C.WGPUTextureAspect(source.Aspect),
 		}
 		if source.Texture != nil {
-			src.texture = source.Texture.ref
+			src.texture = source.Texture.use().ref
 		}
 	}
 
@@ -291,7 +329,7 @@ func (p *CommandEncoder) TryCopyTextureToTexture(source *TexelCopyTextureInfo, d
 			aspect: C.WGPUTextureAspect(destination.Aspect),
 		}
 		if destination.Texture != nil {
-			dst.texture = destination.Texture.ref
+			dst.texture = destination.Texture.use().ref
 		}
 	}
 
@@ -308,9 +346,9 @@ func (p *CommandEncoder) TryCopyTextureToTexture(source *TexelCopyTextureInfo, d
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderCopyTextureToTexture(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		&src,
 		&dst,
 		&cpySize,
@@ -319,7 +357,10 @@ func (p *CommandEncoder) TryCopyTextureToTexture(source *TexelCopyTextureInfo, d
 	return errh.ToError()
 }
 
-func (p *CommandEncoder) TryFinish(descriptor *CommandBufferDescriptor) (*CommandBuffer, error) {
+//go:noinline
+func (p *CommandEncoder) initCommandBuffer(commands *CommandBuffer, descriptor *CommandBufferDescriptor) error {
+	defer runtime.KeepAlive(p)
+
 	var desc *C.WGPUCommandBufferDescriptor
 
 	if descriptor != nil && descriptor.Label != "" {
@@ -335,20 +376,26 @@ func (p *CommandEncoder) TryFinish(descriptor *CommandBufferDescriptor) (*Comman
 	defer errh.Done()
 
 	ref := C.go_wgpuCommandEncoderFinish(
-		p.device,
+		p.use().device,
 		errh.errStr,
-		p.ref,
+		p.use().ref,
 		desc,
 	)
+	p.Release()
+
 	if err := errh.ToError(); err != nil {
 		C.wgpuCommandBufferRelease(ref)
-		return nil, err
+		return err
 	}
 
-	return releaseOnGC(&CommandBuffer{ref: ref}), nil
+	commands.init(ref)
+
+	return nil
 }
 
 func (p *CommandEncoder) TryInsertDebugMarker(markerLabel string) error {
+	defer runtime.KeepAlive(p)
+
 	label := stringViewOf(markerLabel)
 	defer label.Release()
 
@@ -356,9 +403,9 @@ func (p *CommandEncoder) TryInsertDebugMarker(markerLabel string) error {
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderInsertDebugMarker(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		label.ToC(),
 	)
 
@@ -366,19 +413,23 @@ func (p *CommandEncoder) TryInsertDebugMarker(markerLabel string) error {
 }
 
 func (p *CommandEncoder) TryPopDebugGroup() error {
+	defer runtime.KeepAlive(p)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderPopDebugGroup(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 	)
 
 	return errh.ToError()
 }
 
 func (p *CommandEncoder) TryPushDebugGroup(groupLabel string) error {
+	defer runtime.KeepAlive(p)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
@@ -387,9 +438,9 @@ func (p *CommandEncoder) TryPushDebugGroup(groupLabel string) error {
 	labelC := label.ToC()
 
 	C.go_wgpuCommandEncoderPushDebugGroup(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
+		p.use().ref,
 		labelC,
 	)
 
@@ -397,17 +448,21 @@ func (p *CommandEncoder) TryPushDebugGroup(groupLabel string) error {
 }
 
 func (p *CommandEncoder) TryResolveQuerySet(querySet *QuerySet, firstQuery uint32, queryCount uint32, destination *Buffer, destinationOffset uint64) error {
+	defer runtime.KeepAlive(p)
+	defer runtime.KeepAlive(querySet)
+	defer runtime.KeepAlive(destination)
+
 	errh := acquireErrorCallback()
 	defer errh.Done()
 
 	C.go_wgpuCommandEncoderResolveQuerySet(
-		p.device,
+		p.use().device,
 		errh.ToPointer(),
-		p.ref,
-		querySet.ref,
+		p.use().ref,
+		querySet.use().ref,
 		C.uint32_t(firstQuery),
 		C.uint32_t(queryCount),
-		destination.ref,
+		destination.use().ref,
 		C.uint64_t(destinationOffset),
 	)
 

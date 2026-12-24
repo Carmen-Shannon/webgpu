@@ -7,12 +7,9 @@ func (p *Buffer) MapAsync(mode MapMode, offset uint64, size uint64, callback Buf
 }
 
 func (p *Buffer) Unmap() { err := p.TryUnmap(); panicIf(err, "Buffer.Unmap failed") }
-func (p *CommandEncoder) BeginRenderPass(descriptor *RenderPassDescriptor) *RenderPassEncoder {
-	r0, err := p.TryBeginRenderPass(descriptor)
-	panicIf(err, "CommandEncoder.BeginRenderPass failed")
-	return r0
-}
 
+// TryClearBuffer fills the range with zeros. Use WholeSize to clear the rest
+// of the buffer. A size of 0 does nothing.
 func (p *CommandEncoder) ClearBuffer(buffer *Buffer, offset uint64, size uint64) {
 	err := p.TryClearBuffer(buffer, offset, size)
 	panicIf(err, "CommandEncoder.ClearBuffer failed")
@@ -38,12 +35,6 @@ func (p *CommandEncoder) CopyTextureToTexture(source *TexelCopyTextureInfo, dest
 	panicIf(err, "CommandEncoder.CopyTextureToTexture failed")
 }
 
-func (p *CommandEncoder) Finish(descriptor *CommandBufferDescriptor) *CommandBuffer {
-	r0, err := p.TryFinish(descriptor)
-	panicIf(err, "CommandEncoder.Finish failed")
-	return r0
-}
-
 func (p *CommandEncoder) InsertDebugMarker(markerLabel string) {
 	err := p.TryInsertDebugMarker(markerLabel)
 	panicIf(err, "CommandEncoder.InsertDebugMarker failed")
@@ -63,6 +54,8 @@ func (p *CommandEncoder) ResolveQuerySet(querySet *QuerySet, firstQuery uint32, 
 	err := p.TryResolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset)
 	panicIf(err, "CommandEncoder.ResolveQuerySet failed")
 }
+
+// TryEnd ends the pass and releases it, even if it returns an error.
 func (p *ComputePassEncoder) End() { err := p.TryEnd(); panicIf(err, "ComputePassEncoder.End failed") }
 func (g *Device) CreateBindGroup(descriptor *BindGroupDescriptor) *BindGroup {
 	r0, err := g.TryCreateBindGroup(descriptor)
@@ -79,12 +72,6 @@ func (g *Device) CreateBindGroupLayout(descriptor *BindGroupLayoutDescriptor) *B
 func (g *Device) CreateBuffer(descriptor *BufferDescriptor) *Buffer {
 	r0, err := g.TryCreateBuffer(descriptor)
 	panicIf(err, "Device.CreateBuffer failed")
-	return r0
-}
-
-func (g *Device) CreateCommandEncoder(descriptor *CommandEncoderDescriptor) *CommandEncoder {
-	r0, err := g.TryCreateCommandEncoder(descriptor)
-	panicIf(err, "Device.CreateCommandEncoder failed")
 	return r0
 }
 
@@ -153,18 +140,5 @@ func (p *Queue) WriteTexture(destination *TexelCopyTextureInfo, data []byte, dat
 
 // TryEnd ends the current render pass encoder.
 // This will also release the instance, so it must not be used afterwards
+// TryEnd ends the pass and releases it, even if it returns an error.
 func (p *RenderPassEncoder) End() { err := p.TryEnd(); panicIf(err, "RenderPassEncoder.End failed") }
-
-// NOTE: you should typically not call [Texture.Release] on the returned texture.
-// Instead, you should call [TextureView.Release] on any [TextureView] you create from it.
-// You need to check the status of the returned texture, or use SurfaceTexture.Get.
-func (g *Surface) GetCurrentTexture() SurfaceTexture {
-	r0, err := g.TryGetCurrentTexture()
-	panicIf(err, "Surface.GetCurrentTexture failed")
-	return r0
-}
-func (g *Texture) CreateView(descriptor *TextureViewDescriptor) *TextureView {
-	r0, err := g.TryCreateView(descriptor)
-	panicIf(err, "Texture.CreateView failed")
-	return r0
-}

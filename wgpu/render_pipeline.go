@@ -9,12 +9,15 @@ package wgpu
 
 */
 import "C"
+import "runtime"
 
 func (g *RenderPipeline) GetBindGroupLayout(groupIndex uint32) *BindGroupLayout {
-	ref := C.wgpuRenderPipelineGetBindGroupLayout(g.ref, C.uint32_t(groupIndex))
+	defer runtime.KeepAlive(g)
+
+	ref := C.wgpuRenderPipelineGetBindGroupLayout(g.use().ref, C.uint32_t(groupIndex))
 	if ref == nil {
 		panic("Failed to acquire BindGroupLayout")
 	}
 
-	return releaseOnGC(&BindGroupLayout{ref: ref})
+	return newBindGroupLayout(ref)
 }

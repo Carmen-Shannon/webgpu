@@ -314,6 +314,9 @@ func (s *State) Render() error {
 		time.Sleep(16 * time.Millisecond)
 		return nil
 	}
+	// The caller owns the surface texture. This deferred Release runs after
+	// Present below.
+	defer nextTexture.Release()
 
 	view, err := nextTexture.TryCreateView(nil)
 	if err != nil {
@@ -332,7 +335,6 @@ func (s *State) Render() error {
 	computePass.SetBindGroup(0, s.particleBindGroups[s.frameNum%2], nil)
 	computePass.DispatchWorkgroups(s.workGroupCount, 1, 1)
 	computePass.TryEnd()
-	computePass.Release() // must release immediately
 
 	renderPass := commandEncoder.BeginRenderPass(&wgpu.RenderPassDescriptor{
 		ColorAttachments: []wgpu.RenderPassColorAttachment{

@@ -7,12 +7,13 @@ package wgpu
 #include <stdlib.h>
 #include <wgpu.h>
 
-extern void gowebgpu_request_adapter_callback_c(WGPURequestAdapterStatus status, WGPUAdapter adapter, char const *message, void *userdata);
+#include "callbacks.h"
 
 */
 import "C"
 import (
-	"errors"
+	"fmt"
+	"runtime"
 	"unsafe"
 )
 
@@ -44,7 +45,7 @@ func CreateInstance(descriptor *InstanceDescriptor) *Instance {
 		panic("Failed to acquire Instance")
 	}
 
-	return releaseOnGC(&Instance{ref: ref})
+	return newInstance(ref)
 }
 
 type SurfaceSourceWindowsHWND struct {
@@ -87,6 +88,8 @@ type SurfaceDescriptor struct {
 }
 
 func (g *Instance) CreateSurface(descriptor *SurfaceDescriptor) *Surface {
+	defer runtime.KeepAlive(g)
+
 	var desc C.WGPUSurfaceDescriptor
 
 	if descriptor != nil {
@@ -169,11 +172,11 @@ func (g *Instance) CreateSurface(descriptor *SurfaceDescriptor) *Surface {
 		}
 	}
 
-	ref := C.wgpuInstanceCreateSurface(g.ref, &desc)
+	ref := C.wgpuInstanceCreateSurface(g.use().ref, &desc)
 	if ref == nil {
 		panic("Failed to acquire Surface")
 	}
-	return releaseOnGC(&Surface{ref: ref})
+	return newSurface(ref, nil)
 }
 
 type requestAdapterCb func(status RequestAdapterStatus, adapter *Adapter, message string)
@@ -185,19 +188,22 @@ func gowebgpu_request_adapter_callback_go(status C.WGPURequestAdapterStatus, ada
 
 	cb, ok := handle.Value().(requestAdapterCb)
 	if ok {
-		adapter := releaseOnGC(&Adapter{ref: adapter})
+		adapter := newAdapter(adapter)
 		cb(RequestAdapterStatus(status), adapter, C.GoStringN(message.data, C.int(message.length)))
 	}
 }
 
 func (g *Instance) RequestAdapter(options *RequestAdapterOptions) (*Adapter, error) {
+	defer runtime.KeepAlive(g)
+	defer runtime.KeepAlive(options)
+
 	var opts *C.WGPURequestAdapterOptions
 
 	if options != nil {
 		opts = &C.WGPURequestAdapterOptions{}
 
 		if options.CompatibleSurface != nil {
-			opts.compatibleSurface = options.CompatibleSurface.ref
+			opts.compatibleSurface = options.CompatibleSurface.use().ref
 		}
 		opts.powerPreference = C.WGPUPowerPreference(options.PowerPreference)
 		opts.forceFallbackAdapter = cBool(options.ForceFallbackAdapter)
@@ -206,25 +212,29 @@ func (g *Instance) RequestAdapter(options *RequestAdapterOptions) (*Adapter, err
 
 	var status RequestAdapterStatus
 	var adapter *Adapter
+	var message string
 
-	var cb requestAdapterCb = func(s RequestAdapterStatus, a *Adapter, _ string) {
+	var cb requestAdapterCb = func(s RequestAdapterStatus, a *Adapter, m string) {
 		status = s
 		adapter = a
+		message = m
 	}
 	handle := newHandle(cb)
-	C.wgpuInstanceRequestAdapter(g.ref, opts, C.WGPURequestAdapterCallbackInfo{
+	C.wgpuInstanceRequestAdapter(g.use().ref, opts, C.WGPURequestAdapterCallbackInfo{
 		mode:      C.WGPUCallbackMode_AllowSpontaneous,
 		callback:  C.WGPURequestAdapterCallback(C.gowebgpu_request_adapter_callback_c),
 		userdata1: handle.ToPointer(),
 	})
 
 	if status != RequestAdapterStatusSuccess {
-		return nil, errors.New("failed to request adapter")
+		return nil, fmt.Errorf("failed to request adapter: %s: %s", status, message)
 	}
 	return adapter, nil
 }
 
 func (g *Instance) EnumerateAdapters(options *InstanceEnumerateAdapterOptons) []*Adapter {
+	defer runtime.KeepAlive(g)
+
 	var opts *C.WGPUInstanceEnumerateAdapterOptions
 	if options != nil {
 		opts = &C.WGPUInstanceEnumerateAdapterOptions{
@@ -232,17 +242,17 @@ func (g *Instance) EnumerateAdapters(options *InstanceEnumerateAdapterOptons) []
 		}
 	}
 
-	size := C.wgpuInstanceEnumerateAdapters(g.ref, opts, nil)
+	size := C.wgpuInstanceEnumerateAdapters(g.use().ref, opts, nil)
 	if size == 0 {
 		return nil
 	}
 
 	adapterRefs := make([]C.WGPUAdapter, size)
-	C.wgpuInstanceEnumerateAdapters(g.ref, opts, (*C.WGPUAdapter)(unsafe.Pointer(&adapterRefs[0])))
+	C.wgpuInstanceEnumerateAdapters(g.use().ref, opts, (*C.WGPUAdapter)(unsafe.Pointer(&adapterRefs[0])))
 
 	adapters := make([]*Adapter, size)
 	for i, ref := range adapterRefs {
-		adapters[i] = releaseOnGC(&Adapter{ref: ref})
+		adapters[i] = newAdapter(ref)
 	}
 	return adapters
 }
@@ -279,8 +289,10 @@ type GlobalReport struct {
 }
 
 func (g *Instance) GenerateReport() GlobalReport {
+	defer runtime.KeepAlive(g)
+
 	var r C.WGPUGlobalReport
-	C.wgpuGenerateReport(g.ref, &r)
+	C.wgpuGenerateReport(g.use().ref, &r)
 
 	mapRegistryReport := func(creport C.WGPURegistryReport) RegistryReport {
 		return RegistryReport{

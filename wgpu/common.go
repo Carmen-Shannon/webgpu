@@ -25,9 +25,11 @@ const (
 type Version uint32
 
 func (v Version) String() string {
-	return "0x" + strconv.FormatUint(uint64(v), 8)
+	return "0x" + strconv.FormatUint(uint64(v), 16)
 }
 
+// Limits of an adapter or device. In DeviceDescriptor.RequiredLimits a limit that is 0
+// or undefined (LimitU32Undefined, LimitU64Undefined) requests the default.
 type Limits struct {
 	MaxTextureDimension1D                     uint32
 	MaxTextureDimension2D                     uint32
@@ -82,6 +84,7 @@ type Origin3D struct {
 // SurfaceConfiguration corresponding to GPUCanvasConfiguration:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpucanvasconfiguration
 type SurfaceConfiguration struct {
+	// Usage defaults to TextureUsageRenderAttachment if it is 0.
 	Usage                      TextureUsage
 	Format                     TextureFormat
 	Width                      uint32
@@ -100,8 +103,12 @@ type TexelCopyTextureInfo struct {
 }
 
 type TexelCopyBufferLayout struct {
-	Offset       uint64
-	BytesPerRow  uint32
+	Offset uint64
+	// BytesPerRow is not set if it is 0 or CopyStrideUndefined.
+	// It is required to copy more than one row.
+	BytesPerRow uint32
+	// RowsPerImage is not set if it is 0 or CopyStrideUndefined.
+	// It is required to copy more than one layer.
 	RowsPerImage uint32
 }
 
@@ -156,6 +163,8 @@ type DeviceLostCallback func(reason DeviceLostReason, message string)
 
 // TextureDescriptor as described:
 // https://gpuweb.github.io/gpuweb/#gputexturedescriptor
+//
+// Size.Height, Size.DepthOrArrayLayers, MipLevelCount and SampleCount default to 1 if they are 0.
 type TextureDescriptor struct {
 	Label         string
 	Usage         TextureUsage
@@ -187,9 +196,11 @@ type BufferMapCallback func(MapAsyncStatus)
 type QueueWorkDoneCallback func(QueueWorkDoneStatus)
 
 type QuerySetDescriptor struct {
-	Label              string
-	Type               QueryType
-	Count              uint32
+	Label string
+	Type  QueryType
+	Count uint32
+	// PipelineStatistics are the values to query if Type is
+	// QueryType(NativeQueryTypePipelineStatistics). Not supported in the browser.
 	PipelineStatistics []PipelineStatisticName
 }
 
@@ -253,9 +264,14 @@ type RenderBundleEncoderDescriptor struct {
 	Label              string
 	ColorFormats       []TextureFormat
 	DepthStencilFormat TextureFormat
-	SampleCount        uint32
-	DepthReadOnly      bool
-	StencilReadOnly    bool
+	// SampleCount defaults to 1 if it is 0.
+	SampleCount     uint32
+	DepthReadOnly   bool
+	StencilReadOnly bool
+}
+
+type RenderBundleDescriptor struct {
+	Label string
 }
 
 type CommandEncoderDescriptor struct {
@@ -263,12 +279,17 @@ type CommandEncoderDescriptor struct {
 }
 
 type TextureViewDescriptor struct {
-	Label           string
-	Format          TextureFormat
-	Dimension       TextureViewDimension
-	BaseMipLevel    uint32
-	MipLevelCount   uint32
-	BaseArrayLayer  uint32
+	Label        string
+	Format       TextureFormat
+	Dimension    TextureViewDimension
+	BaseMipLevel uint32
+	// MipLevelCount defaults to all levels from BaseMipLevel on if it is 0
+	// or MipLevelCountUndefined.
+	MipLevelCount  uint32
+	BaseArrayLayer uint32
+	// ArrayLayerCount defaults to the number of layers that fits the dimension of the
+	// view if it is 0 or ArrayLayerCountUndefined: 1 for 1D, 2D and 3D, 6 for cube, and
+	// all layers from BaseArrayLayer on for 2D array and cube array.
 	ArrayLayerCount uint32
 	Aspect          TextureAspect
 }
@@ -296,16 +317,18 @@ type AdapterInfo struct {
 }
 
 type SamplerDescriptor struct {
-	Label         string
-	AddressModeU  AddressMode
-	AddressModeV  AddressMode
-	AddressModeW  AddressMode
-	MagFilter     FilterMode
-	MinFilter     FilterMode
-	MipmapFilter  MipmapFilterMode
-	LodMinClamp   float32
-	LodMaxClamp   float32
-	Compare       CompareFunction
+	Label        string
+	AddressModeU AddressMode
+	AddressModeV AddressMode
+	AddressModeW AddressMode
+	MagFilter    FilterMode
+	MinFilter    FilterMode
+	MipmapFilter MipmapFilterMode
+	LodMinClamp  float32
+	// LodMaxClamp has no default: 0 allows only the first mip level. WebGPU's own default is 32.
+	LodMaxClamp float32
+	Compare     CompareFunction
+	// MaxAnisotropy defaults to 1 if it is 0.
 	MaxAnisotropy uint16
 }
 
@@ -327,9 +350,10 @@ type BindGroupDescriptor struct {
 // BindGroupEntry as described:
 // https://gpuweb.github.io/gpuweb/#dictdef-gpubindgroupentry
 type BindGroupEntry struct {
-	Binding     uint32
-	Buffer      *Buffer
-	Offset      uint64
+	Binding uint32
+	Buffer  *Buffer
+	Offset  uint64
+	// Size defaults to the rest of the buffer from Offset on if it is 0 or WholeSize.
 	Size        uint64
 	Sampler     *Sampler
 	TextureView *TextureView
@@ -338,7 +362,8 @@ type BindGroupEntry struct {
 // ProgrammableStageDescriptor as described:
 // https://gpuweb.github.io/gpuweb/#gpuprogrammablestage
 type ProgrammableStageDescriptor struct {
-	Module     *ShaderModule
+	Module *ShaderModule
+	// EntryPoint can be empty if the module has only one entry point for the stage.
 	EntryPoint string
 }
 

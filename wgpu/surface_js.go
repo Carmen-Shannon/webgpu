@@ -21,22 +21,17 @@ func (g *Surface) GetCapabilities(adapter *Adapter) (ret SurfaceCapabilities) {
 }
 
 func (g *Surface) Configure(device *Device, config *SurfaceConfiguration) {
-	jsConfig := pointerToJS(config).(map[string]any)
-	jsConfig["device"] = pointerToJS(device)
+	jsConfig := config.toJS()
+	jsConfig.Set("device", pointerToJS(device))
 	g.jsValue.Call("configure", jsConfig)
 }
 
-func (g *Surface) TryGetCurrentTexture() (_ SurfaceTexture, err error) {
+func (g *Surface) initCurrentTexture(current *SurfaceTexture) (err error) {
 	defer handleJsException(&err)
 
-	surfaceTexture := SurfaceTexture{
-		Status: SurfaceGetCurrentTextureStatusSuccessOptimal,
-		Texture: &Texture{
-			jsValue: g.jsValue.Call("getCurrentTexture"),
-		},
-	}
-
-	return surfaceTexture, nil
+	current.Texture.jsValue = g.jsValue.Call("getCurrentTexture")
+	current.Status = SurfaceGetCurrentTextureStatusSuccessOptimal
+	return nil
 }
 
 // Present is a no-op on javascript. The surface is automatically presented at the end

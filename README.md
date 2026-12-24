@@ -3,12 +3,42 @@
 
 # WebGPU
 
-Current upstream version: v29.0.0.0
+Current upstream version: v29.0.1.1
 
 Go bindings for WebGPU, a cross-platform, safe graphics API.
 
 It runs natively using [wgpu-native](https://github.com/gfx-rs/wgpu-native) on Vulkan, Metal, D3D12 and OpenGL ES. As
 there is still no cgo for wasm, wasm/web builds with `GOOS=js` are using the browser WebGPU interface directly.
+Native builds need cgo.
+
+In the browser, `Queue.WriteBuffer` and `Queue.WriteTexture` copy the data into a JavaScript array first. To avoid
+that copy, expose the instantiated module as a global `wasm` variable before calling `go.run`:
+
+```js
+let wasm;
+wasm = await WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject);
+go.run(wasm.instance);
+```
+
+`MapAsync` and `OnSubmittedWorkDone` return at once and run their callback later. Read a mapped buffer in the callback,
+or after `Device.Poll(true, nil)`, which waits for the submitted work and the callbacks. This works the same on native
+and in the browser.
+
+In the browser, `RequestAdapter`, `RequestDevice` and `Device.Poll(true, nil)` block until the browser has finished the
+operation. Never call them directly in a JavaScript callback created with `js.FuncOf`, such as a `requestAnimationFrame`
+callback. The browser can only finish the operation after the callback has returned, so the program deadlocks. Start a
+goroutine instead:
+
+```go
+frame := js.FuncOf(func(js.Value, []js.Value) any {
+	go render()
+	return nil
+})
+js.Global().Call("requestAnimationFrame", frame)
+```
+
+The texture returned by `Surface.GetCurrentTexture` is only valid during the current frame. Submit the work that renders
+to it before you call a function that blocks.
 
 This fork enhances the API by introducing garbage collection for types returned by WebGPU, preventing object leaks when
 `Release()` is not called, thus mirroring browser/JavaScript WebGPU behavior.
@@ -28,6 +58,18 @@ You might need to have dependencies installed. For debian/ubuntu, you can do
 apt install -y libegl1-mesa-dev mesa-vulkan-drivers \
     libasound2-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev libxxf86vm-dev \
     libxkbcommon-dev libwayland-dev
+```
+
+### iOS simulator
+
+With `GOOS=ios`, the libraries are for iOS devices on arm64, and for the iOS simulator on amd64 (Intel Macs).
+To build for the iOS simulator on Apple silicon (arm64), add the `iossimulator` build tag, with the
+iOS simulator SDK, for example:
+```sh
+SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+FLAGS="-isysroot $SDK -mios-simulator-version-min=13.0 -arch arm64"
+GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$(xcrun --sdk iphonesimulator -f clang)" \
+    CGO_CFLAGS="$FLAGS" CGO_LDFLAGS="$FLAGS" go build -tags iossimulator .
 ```
 
 ## Error handling
